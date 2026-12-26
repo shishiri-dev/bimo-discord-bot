@@ -499,6 +499,7 @@ function pick(text) {
 
 function stripNonLang(text) {
   return String(text || '')
+    .replace(/[\u2028\u2029\u0085]/g, '\n')
     .split('\n')
     .map((l) => l.replace(/[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef\uac00-\ud7af]/g, ' ').replace(/[ \t]{2,}/g, ' ').trim())
     .filter((l) => l.length === 0 || (l.length >= 3 && /[\p{L}\p{N}]/u.test(l)))
@@ -820,7 +821,7 @@ async function handleRequest(req, res) {
   }
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Bimo is running v4');
+    return res.end('Bimo is running v5');
   }
   if (!u.pathname.startsWith('/bridge/')) return json(res, 404, { error: 'not found' });
   if (!BRIDGE_KEY) return json(res, 503, { error: 'bridge disabled' });
