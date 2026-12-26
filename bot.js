@@ -581,8 +581,13 @@ function toolSummary(results) {
       return 'ما لقيت نتيجة مناسبة لـ ' + text.split(':').slice(1).join(':').trim() + '. جرّب صياغة ثانية.';
     }
     if (/^error:|^search failed/i.test(text)) continue;
-    const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.includes(' | ')).slice(0, 2);
-    if (lines.length) return lines.join('\n');
+    const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.includes(' | ')).slice(0, 1);
+    if (lines.length) {
+      const parts = lines[0].split(' | ');
+      const title = String(parts[0] || '').slice(0, 90);
+      const url = String(parts[1] || '').slice(0, 140);
+      return 'ما قدرت أرتّب جواب كامل الآن. أقرب نتيجة لقيتها: ' + title + (url ? '\n' + url : '');
+    }
   }
   return null;
 }
@@ -821,7 +826,7 @@ async function handleRequest(req, res) {
   }
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Bimo is running v5');
+    return res.end('Bimo is running v6');
   }
   if (!u.pathname.startsWith('/bridge/')) return json(res, 404, { error: 'not found' });
   if (!BRIDGE_KEY) return json(res, 503, { error: 'bridge disabled' });
