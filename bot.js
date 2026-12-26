@@ -720,6 +720,7 @@ client.on(Events.MessageCreate, async (message) => {
     searchOverride = buildQuery(text);
     const modelText = text ? await askModel(text, authorName) : null;
     const answer = trimReply(stripNonLang(sanitize(modelText || '')) || pick(text), MAX_REPLY);
+    console.log('answer dump: ' + JSON.stringify(answer).slice(0, 400));
     await message.reply({ content: answer, allowedMentions: { repliedUser: false } });
   } catch (err) {
     console.error('reply failed: ' + (err && err.message ? err.message : err));
@@ -826,7 +827,7 @@ async function handleRequest(req, res) {
   }
   if (u.pathname === '/' || u.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Bimo is running v6');
+    return res.end('Bimo is running v7');
   }
   if (!u.pathname.startsWith('/bridge/')) return json(res, 404, { error: 'not found' });
   if (!BRIDGE_KEY) return json(res, 503, { error: 'bridge disabled' });
