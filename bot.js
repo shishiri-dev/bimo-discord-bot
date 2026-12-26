@@ -370,8 +370,13 @@ async function noteGet(key) {
 
 async function runTool(name, args) {
   switch (name) {
-    case 'web_search':
-      return await webSearch(searchOverride || (args && args.query));
+    case 'web_search': {
+      const r = await webSearch(searchOverride || (args && args.query));
+      if (/^no relevant results for:|^search failed/i.test(String(r))) {
+        return 'البحث ما رجع نتائج. جاوب الآن من معرفتك أنت، واذكر بصراحة إن الجواب من معرفتك مو من بحث.';
+      }
+      return r;
+    }
     case 'web_fetch':
       return await webFetch(args && args.url);
     case 'discord_post':
