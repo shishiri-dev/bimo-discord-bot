@@ -355,9 +355,19 @@ function pick(text) {
   return 'أنا Bimo، بوت السيرفر. سؤالك وصلني — اسألني بشكل مباشر وأرد عليك.';
 }
 
-async function postChat(model, messages, withTools) {
+function sanitize(text) {
+  let t = String(text || '');
+  t = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ');
+  t = t.replace(/<\/?tool_call>/gi, ' ');
+  t = t.replace(/<arg_key>[\s\S]*?<\/arg_key>/gi, ' ');
+  t = t.replace(/<arg_value>[\s\S]*?<\/arg_value>/gi, ' ');
+  t = t.replace(/<\/?arg_(key|value)>/gi, ' ');
+  return t.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function postChat(model, messages, withTools, budgetMs) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
+  const timer = setTimeout(() => ctrl.abort(), Math.max(5000, budgetMs || 30000));
   try {
     const body = {
       model,
@@ -393,8 +403,24 @@ async function postChat(model, messages, withTools) {
   }
 }
 
+function toolSummary(results) {
+  const lines = [];
+  for (const r of results) {
+    const text = String(r || '').trim();
+    if (!text || /^error:/i.test(text)) continue;
+    for (const line of text.split('\n')) {
+      if (line.trim().startsWith('- ') || line.trim().length > 0) lines.push(line.trim());
+      if (lines.length >= 3) break;
+    }
+    if (lines.length >= 3) break;
+  }
+  if (!lines.length) return null;
+  return ('لقيت هذا:\n' + lines.join('\n')).slice(0, 700);
+}
+
 async function askModel(userText, authorName) {
   if (!ZAI_KEY) return null;
+  const deadline = Date.now() + 48000;
   for (const model of ZAI_MODELS) {
     const messages = [
       { role: 'system', content: SYSTEM },
@@ -402,10 +428,14 @@ async function askModel(userText, authorName) {
     ];
     let calls = 0;
     let answered = null;
+    let summary = null;
     for (let round = 0; round <= MAX_ROUNDS && answered === null; round++) {
       const last = round === MAX_ROUNDS;
+      const left = deadline - Date.now();
+      if (left < 6000) break;
+      const budget = Math.min(last ? 20000 : 45000, left);
       const t0 = Date.now();
-      const data = await postChat(model, messages, !last);
+      const data = await postChat(model, messages, !last, budget);
       if (data) console.log('model ' + model + ' round ' + round + ' in ' + (Date.now() - t0) + 'ms');
       if (!data || !data.choices || !data.choices[0]) break;
       const msg = data.choices[0].message || {};
@@ -426,17 +456,19 @@ async function askModel(userText, authorName) {
           } catch (err) {
             result = 'error: ' + (err && err.message ? err.message : err);
           }
+          if (!summary) summary = toolSummary([result]);
           console.log('tool ' + name + ' -> ' + String(result).slice(0, 120).replace(/\s+/g, ' '));
           messages.push({ role: 'tool', tool_call_id: tc.id, content: String(result).slice(0, 4000) });
         }
         continue;
       }
       const raw = typeof msg.content === 'string' ? msg.content : '';
-      const text = raw.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ').replace(/<\/?arg_(key|value)>/gi, ' ').trim();
+      const text = sanitize(raw);
       if (text) answered = text;
       else break;
     }
     if (answered) return answered;
+    if (summary) return summary;
   }
   return null;
 }
@@ -492,7 +524,7 @@ client.on(Events.MessageCreate, async (message) => {
 
     const authorName = (message.member && message.member.displayName) || (message.author && message.author.username) || '';
     const modelText = text ? await askModel(text, authorName) : null;
-    const answer = (modelText || pick(text)).slice(0, MAX_REPLY);
+    const answer = (sanitize(modelText || '') || pick(text)).slice(0, MAX_REPLY);
     await message.reply({ content: answer, allowedMentions: { repliedUser: false } });
   } catch (err) {
     console.error('reply failed: ' + (err && err.message ? err.message : err));
