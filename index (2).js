@@ -2,6 +2,7 @@
 // Talks to the z.ai GLM chat API with a small, locked-down set of tools:
 // web search, web fetch, post/read inside the «بيمو» server, and a notes store.
 const http = require('node:http');
+const crypto = require('node:crypto');
 const { Client, GatewayIntentBits, Partials, Events, ChannelType } = require('discord.js');
 
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -14,11 +15,15 @@ if (!TOKEN) {
 
 const ZAI_KEY = process.env.ZAI_API_KEY || '';
 const ZAI_URL = process.env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4/chat/completions';
-const ZAI_MODELS = (process.env.ZAI_MODEL || 'glm-4.7-flash,glm-4.5-flash')
+const ZAI_MODELS = (process.env.ZAI_MODEL || 'glm-4.5-flash,glm-4.7-flash')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
 
+const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
+const MAX_QUEUE = 200;
+const queue = [];
+let nextId = 1;
 const MAX_ROUNDS = 1; // one tool round only, then a plain answer
 const MAX_CALLS = 3; // tool executions per message
 const MAX_REPLY = 900;
@@ -158,22 +163,51 @@ function decodeDdg(href) {
   }
 }
 
+function decodeBing(href) {
+  try {
+    const u = new URL(href, 'https://www.bing.com');
+    const v = u.searchParams.get('u');
+    if (v && v.startsWith('a1')) {
+      const b = v.slice(2);
+      const pad = b + '='.repeat((4 - (b.length % 4)) % 4);
+      const s2 = Buffer.from(pad.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+      if (/^https?:\/\//.test(s2)) return s2;
+    }
+    return u.toString();
+  } catch (_) {
+    return href;
+  }
+}
+
 async function webSearch(query) {
   const q = String(query || '').trim().slice(0, 300);
   if (!q) return 'error: empty query';
-  const res = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
-    headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) BimoBot/1.0' },
-    signal: AbortSignal.timeout(15000),
-  });
-  const html = await res.text();
-  const out = [];
-  const re = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let m;
-  while ((m = re.exec(html)) && out.length < 5) {
-    out.push('- ' + stripHtml(m[2]).slice(0, 120) + ' | ' + decodeDdg(m[1]));
+  const headers = {
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
+    'accept-language': 'en-US,en;q=0.9,ar;q=0.8',
+  };
+  try {
+    const res = await fetch('https://www.bing.com/search?q=' + encodeURIComponent(q) + '&setlang=en', {
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+    const html = await res.text();
+    const out = [];
+    for (const block of html.split(/<li class="b_algo"/).slice(1)) {
+      const m = block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
+      if (!m) continue;
+      const p = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+      const url = decodeBing(m[1]);
+      if (!/^https?:\/\//.test(url)) continue;
+      out.push('- ' + stripHtml(m[2]).slice(0, 110) + ' | ' + url + (p ? ' | ' + stripHtml(p[1]).slice(0, 150) : ''));
+      if (out.length >= 5) break;
+    }
+    if (out.length) return out.join('\n');
+    return 'search returned no results';
+  } catch (err) {
+    console.error('web_search failed: ' + (err && err.message ? err.message : err));
+    return 'search failed: the search service could not be reached';
   }
-  if (!out.length) return 'no results';
-  return out.join('\n');
 }
 
 async function webFetch(rawUrl) {
@@ -369,7 +403,9 @@ async function askModel(userText, authorName) {
     let answered = null;
     for (let round = 0; round <= MAX_ROUNDS && answered === null; round++) {
       const last = round === MAX_ROUNDS;
+      const t0 = Date.now();
       const data = await postChat(model, messages, !last);
+      if (data) console.log('model ' + model + ' round ' + round + ' in ' + (Date.now() - t0) + 'ms');
       if (!data || !data.choices || !data.choices[0]) break;
       const msg = data.choices[0].message || {};
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -394,8 +430,9 @@ async function askModel(userText, authorName) {
         }
         continue;
       }
-      const text = msg.content;
-      if (typeof text === 'string' && text.trim()) answered = text.trim();
+      const raw = typeof msg.content === 'string' ? msg.content : '';
+      const text = raw.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ').replace(/<\/?arg_(key|value)>/gi, ' ').trim();
+      if (text) answered = text;
       else break;
     }
     if (answered) return answered;
@@ -404,6 +441,30 @@ async function askModel(userText, authorName) {
 }
 
 // ---------- discord ----------
+
+async function runLoopbackTest(message, item) {
+  const t0 = Date.now();
+  const base = 'http://127.0.0.1:' + port;
+  try {
+    const r1 = await fetch(base + '/bridge/messages?since=' + (item.id - 1), { headers: { 'x-bridge-key': BRIDGE_KEY } });
+    const j1 = await r1.json();
+    const found = Array.isArray(j1.messages) && j1.messages.some((m) => m.id === item.id);
+    const r2 = await fetch(base + '/bridge/reply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bridge-key': BRIDGE_KEY },
+      body: JSON.stringify({ id: item.id, text: 'اختبار الجسر: وصلت رسالتك ورديت عليك من الجسر.' }),
+    });
+    const j2 = await r2.json().catch(() => ({}));
+    const total = Date.now() - t0;
+    console.log('loopback test: queued=' + (found ? 'yes' : 'no') + ' replyStatus=' + r2.status + ' postMs=' + (j2.postMs || 0) + ' total=' + total + 'ms');
+    if (!found || !r2.ok) {
+      await message.reply({ content: 'اختبار الجسر ما نجح، شوف اللوق.', allowedMentions: { repliedUser: false } });
+    }
+  } catch (err) {
+    console.error('loopback test failed: ' + (err && err.message ? err.message : err));
+    await message.reply({ content: 'اختبار الجسر ما نجح، شوف اللوق.', allowedMentions: { repliedUser: false } });
+  }
+}
 
 client.on(Events.MessageCreate, async (message) => {
   try {
@@ -414,6 +475,20 @@ client.on(Events.MessageCreate, async (message) => {
     if (!isDM && !mentioned) return;
 
     const text = (message.content || '').replace(/<@!?\d+>/g, ' ').trim();
+
+    if (isDM) {
+      const item = enqueueDm(message);
+      if (/^\s*!\s*(اختبار|test)/i.test(text)) {
+        await runLoopbackTest(message, item);
+        return;
+      }
+      const forOwner = /^\s*!/.test(text) || /لمحمد|لميدو|للمساعد/.test(text);
+      if (forOwner) {
+        await message.reply({ content: 'وصلتني. أوصلها لمحمد وأرد عليك هنا.', allowedMentions: { repliedUser: false } });
+        return;
+      }
+    }
+
     const authorName = (message.member && message.member.displayName) || (message.author && message.author.username) || '';
     const modelText = text ? await askModel(text, authorName) : null;
     const answer = (modelText || pick(text)).slice(0, MAX_REPLY);
@@ -423,8 +498,9 @@ client.on(Events.MessageCreate, async (message) => {
   }
 });
 
-client.once(Events.ClientReady, (c) => {
+client.once(Events.ClientReady, async (c) => {
   console.log('logged in as ' + c.user.tag);
+  await restoreQueue();
   console.log('model path: ' + (ZAI_KEY ? ZAI_MODELS.join(',') : 'off (no ZAI_API_KEY, canned replies only)'));
 });
 client.on(Events.Error, (e) => console.error('client error: ' + (e && e.message ? e.message : e)));
@@ -433,12 +509,174 @@ client.login(TOKEN).catch((e) => {
   process.exit(1);
 });
 
+// ---------- bridge (queue + reply endpoints) ----------
+
+function sameKey(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a || '')).digest();
+  const hb = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function json(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 8192) {
+        reject(new Error('body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function enqueueDm(message) {
+  const text = String(message.content || '').slice(0, 1000);
+  const item = {
+    id: nextId++,
+    ts: new Date().toISOString(),
+    text,
+    channelId: message.channelId || '',
+    userId: (message.author && message.author.id) || '',
+    replied: false,
+  };
+  queue.push(item);
+  if (queue.length > MAX_QUEUE) queue.shift();
+  persistDm(item);
+  console.log('dm queued id=' + item.id + ' at ' + item.ts);
+  return item;
+}
+
+async function persistDm(item) {
+  try {
+    const ch = await notesChannel();
+    if (!ch) return;
+    await ch.send({ content: ('DM ' + item.id + ' :: ' + item.text).slice(0, 1900), allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('persist dm failed: ' + (err && err.message ? err.message : err));
+  }
+}
+
+async function restoreQueue() {
+  try {
+    const ch = await notesChannel();
+    if (!ch) return;
+    const messages = await ch.messages.fetch({ limit: 100 });
+    const items = [];
+    for (const m of messages.values()) {
+      const body = String(m.content || '');
+      const mm = body.match(/^DM (\d+) :: ([\s\S]*)$/);
+      if (!mm) continue;
+      items.push({ id: Number(mm[1]), ts: m.createdAt.toISOString(), text: mm[2], channelId: '', userId: '', replied: false });
+    }
+    items.sort((a, b) => a.id - b.id);
+    for (const it of items) if (!queue.find((q) => q.id === it.id)) queue.push(it);
+    if (items.length) nextId = Math.max(nextId, items[items.length - 1].id + 1);
+    console.log('restored ' + items.length + ' dm(s) from #' + NOTES_CHANNEL);
+  } catch (err) {
+    console.error('restore failed: ' + (err && err.message ? err.message : err));
+  }
+}
+
+async function handleRequest(req, res) {
+  let u;
+  try {
+    u = new URL(req.url, 'http://localhost');
+  } catch (_) {
+    return json(res, 400, { error: 'bad url' });
+  }
+  if (u.pathname === '/' || u.pathname === '/health') {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end('Bimo is running');
+  }
+  if (!u.pathname.startsWith('/bridge/')) return json(res, 404, { error: 'not found' });
+  if (!BRIDGE_KEY) return json(res, 503, { error: 'bridge disabled' });
+  const provided = req.headers['x-bridge-key'] || u.searchParams.get('key') || '';
+  if (!sameKey(provided, BRIDGE_KEY)) return json(res, 401, { error: 'unauthorized' });
+
+  if (req.method === 'GET' && u.pathname === '/bridge/messages') {
+    const since = Number(u.searchParams.get('since') || 0) || 0;
+    const messages = queue
+      .filter((m) => m.id > since)
+      .map((m) => ({ id: m.id, ts: m.ts, text: m.text, replied: m.replied, canReply: Boolean(m.channelId) }));
+    return json(res, 200, { count: messages.length, messages });
+  }
+
+  if (req.method === 'POST' && u.pathname === '/bridge/reply') {
+    let body;
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch (_) {
+      return json(res, 400, { error: 'bad json' });
+    }
+    const id = Number(body.id);
+    const text = String(body.text || '').trim();
+    if (!id || !text) return json(res, 400, { error: 'id and text are required' });
+    const item = queue.find((m) => m.id === id);
+    if (!item) return json(res, 404, { error: 'unknown id' });
+    if (!item.channelId) return json(res, 409, { error: 'that message has no dm channel to reply to' });
+    const t0 = Date.now();
+    try {
+      const channel = await client.channels.fetch(item.channelId);
+      const sent = await channel.send({ content: safeText(text), allowedMentions: { parse: [] } });
+      item.replied = true;
+      item.repliedTs = new Date().toISOString();
+      const sinceDm = Date.now() - Date.parse(item.ts);
+      console.log('bridge reply id=' + id + ' posted in ' + (Date.now() - t0) + 'ms, dm->reply ' + sinceDm + 'ms');
+      return json(res, 200, { ok: true, id, messageId: sent.id, postMs: Date.now() - t0, sinceDmMs: sinceDm });
+    } catch (err) {
+      console.error('bridge reply failed: ' + (err && err.message ? err.message : err));
+      return json(res, 502, { error: 'could not post the reply' });
+    }
+  }
+
+  return json(res, 404, { error: 'not found' });
+}
+
 const port = Number(process.env.PORT) || 0;
 if (port) {
   http
     .createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Bimo is running');
+      handleRequest(req, res).catch((err) => {
+        console.error('http handler failed: ' + (err && err.message ? err.message : err));
+        try {
+          json(res, 500, { error: 'server error' });
+        } catch (_) {}
+      });
     })
-    .listen(port, () => console.log('http listening on ' + port));
+    .listen(port, () => {
+      console.log('http listening on ' + port);
+      bridgeSelfTest();
+    });
+}
+
+async function bridgeSelfTest() {
+  if (!BRIDGE_KEY || !port) {
+    console.log('bridge: off (no BRIDGE_KEY or no port)');
+    return;
+  }
+  const base = 'http://127.0.0.1:' + port;
+  try {
+    const ok = await fetch(base + '/bridge/messages?since=0', { headers: { 'x-bridge-key': BRIDGE_KEY } });
+    const bad = await fetch(base + '/bridge/messages?since=0', { headers: { 'x-bridge-key': 'wrong-key' } });
+    const nf = await fetch(base + '/bridge/reply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-bridge-key': BRIDGE_KEY },
+      body: JSON.stringify({ id: 987654321, text: 'noop' }),
+    });
+    console.log('bridge self-test: with key ' + ok.status + ', wrong key ' + bad.status + ', unknown id ' + nf.status);
+  } catch (err) {
+    console.error('bridge self-test failed: ' + (err && err.message ? err.message : err));
+  }
 }
