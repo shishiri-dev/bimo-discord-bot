@@ -22,6 +22,17 @@ const ZAI_MODELS = (process.env.ZAI_MODEL || 'glm-4.5-flash,glm-4.7-flash')
 
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_QUEUE = 200;
+let searchOverride = '';
+
+function buildQuery(text) {
+  const q = String(text || '')
+    .replace(/<@!?\d+>/g, ' ')
+    .replace(/ابحث لي عن|ابحث لي|ابحث عن|أبحث عن|دور لي عن|دور عن|ابحث|أعطني الرابط|أعطني رابط|مع الرابط|وأعطني|من فضلك|لو سمحت/gi, ' ')
+    .replace(/[؟?]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return q.slice(0, 200);
+}
 const queue = [];
 let nextId = 1;
 const MAX_ROUNDS = 1; // one tool round only, then a plain answer
@@ -193,18 +204,21 @@ async function webSearch(query) {
       signal: AbortSignal.timeout(15000),
     });
     const html = await res.text();
-    const out = [];
+    const items = [];
     for (const block of html.split(/<li class="b_algo"/).slice(1)) {
       const m = block.match(/<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/);
       if (!m) continue;
       const p = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
       const url = decodeBing(m[1]);
       if (!/^https?:\/\//.test(url)) continue;
-      out.push('- ' + stripHtml(m[2]).slice(0, 110) + ' | ' + url + (p ? ' | ' + stripHtml(p[1]).slice(0, 150) : ''));
-      if (out.length >= 5) break;
+      items.push({ title: stripHtml(m[2]).slice(0, 110), url, snippet: p ? stripHtml(p[1]).slice(0, 160) : '' });
+      if (items.length >= 8) break;
     }
-    if (out.length) return out.join('\n');
-    return 'search returned no results';
+    const tokens = q.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+    const scored = items.filter((it) => tokens.some((t) => (it.title + ' ' + it.snippet).toLowerCase().includes(t)));
+    const use = scored.length ? scored : [];
+    if (!use.length) return 'no relevant results for: ' + q;
+    return use.slice(0, 5).map((it) => it.title + ' | ' + it.url).join('\n');
   } catch (err) {
     console.error('web_search failed: ' + (err && err.message ? err.message : err));
     return 'search failed: the search service could not be reached';
@@ -315,7 +329,7 @@ async function noteGet(key) {
 async function runTool(name, args) {
   switch (name) {
     case 'web_search':
-      return await webSearch(args && args.query);
+      return await webSearch(searchOverride || (args && args.query));
     case 'web_fetch':
       return await webFetch(args && args.url);
     case 'discord_post':
@@ -404,18 +418,17 @@ async function postChat(model, messages, withTools, budgetMs) {
 }
 
 function toolSummary(results) {
-  const lines = [];
   for (const r of results) {
     const text = String(r || '').trim();
-    if (!text || /^error:/i.test(text)) continue;
-    for (const line of text.split('\n')) {
-      if (line.trim().startsWith('- ') || line.trim().length > 0) lines.push(line.trim());
-      if (lines.length >= 3) break;
+    if (!text) continue;
+    if (/^no relevant results for:/i.test(text)) {
+      return 'ما لقيت نتيجة مناسبة لـ ' + text.split(':').slice(1).join(':').trim() + '. جرّب صياغة ثانية.';
     }
-    if (lines.length >= 3) break;
+    if (/^error:|^search failed/i.test(text)) continue;
+    const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.includes(' | ')).slice(0, 2);
+    if (lines.length) return lines.join('\n');
   }
-  if (!lines.length) return null;
-  return ('لقيت هذا:\n' + lines.join('\n')).slice(0, 700);
+  return null;
 }
 
 async function askModel(userText, authorName) {
@@ -523,6 +536,7 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     const authorName = (message.member && message.member.displayName) || (message.author && message.author.username) || '';
+    searchOverride = buildQuery(text);
     const modelText = text ? await askModel(text, authorName) : null;
     const answer = (sanitize(modelText || '') || pick(text)).slice(0, MAX_REPLY);
     await message.reply({ content: answer, allowedMentions: { repliedUser: false } });
