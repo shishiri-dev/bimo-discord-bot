@@ -13,6 +13,7 @@ if (!TOKEN) {
   process.exit(1);
 }
 
+const TAVILY_KEY = process.env.TAVILY_API_KEY || '';
 const ZAI_KEY = process.env.ZAI_API_KEY || '';
 const ZAI_URL = process.env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4/chat/completions';
 const ZAI_MODELS = (process.env.ZAI_MODEL || 'glm-4.5-flash,glm-4.7-flash')
@@ -266,6 +267,37 @@ async function zaiSearch(query) {
   }
 }
 
+async function tavilySearch(query) {
+  if (!TAVILY_KEY) return null;
+  try {
+    const res = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TAVILY_KEY },
+      body: JSON.stringify({
+        query: String(query).slice(0, 380),
+        search_depth: 'basic',
+        max_results: 5,
+        include_answer: false,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      console.error('tavily http ' + res.status);
+      return null;
+    }
+    const data = await res.json();
+    const items = Array.isArray(data.results) ? data.results : [];
+    if (!items.length) return null;
+    return items
+      .slice(0, 5)
+      .map((it) => (it.title || '') + ' | ' + (it.url || '') + (it.content ? ' | ' + String(it.content).replace(/\s+/g, ' ').slice(0, 200) : ''))
+      .join('\n');
+  } catch (err) {
+    console.error('tavily failed: ' + (err && err.message ? err.message : err));
+    return null;
+  }
+}
+
 async function webSearch(query) {
   const q = String(query || '').trim().slice(0, 300);
   if (!q) return 'error: empty query';
@@ -273,6 +305,8 @@ async function webSearch(query) {
     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
     'accept-language': 'en-US,en;q=0.9,ar;q=0.8',
   };
+  const tv = await tavilySearch(q);
+  if (tv) return tv;
   const ddg = await ddgSearch(q);
   if (ddg) return ddg;
   const z = await zaiSearch(q);
