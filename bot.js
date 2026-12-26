@@ -165,7 +165,8 @@ function decodeDdg(href) {
 
 function decodeBing(href) {
   try {
-    const u = new URL(href, 'https://www.bing.com');
+    const clean = String(href).replace(/&amp;/g, '&').replace(/&#x2F;/g, '/');
+    const u = new URL(clean, 'https://www.bing.com');
     const v = u.searchParams.get('u');
     if (v && v.startsWith('a1')) {
       const b = v.slice(2);
