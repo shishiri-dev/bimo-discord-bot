@@ -23,6 +23,7 @@ const ZAI_MODELS = (process.env.ZAI_MODEL || 'glm-4.5-flash,glm-4.7-flash')
 const BRIDGE_KEY = process.env.BRIDGE_KEY || '';
 const MAX_QUEUE = 200;
 let searchOverride = '';
+let zaiSearchDisabled = false;
 
 function buildQuery(text) {
   const q = String(text || '')
@@ -219,7 +220,7 @@ async function ddgSearch(q) {
       method: 'POST',
       headers,
       body: 'q=' + encodeURIComponent(q),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(8000),
     });
     const html = await res.text();
     const out = [];
@@ -239,7 +240,7 @@ async function ddgSearch(q) {
 }
 
 async function zaiSearch(query) {
-  if (!ZAI_KEY) return null;
+  if (!ZAI_KEY || zaiSearchDisabled) return null;
   try {
     const res = await fetch('https://api.z.ai/api/paas/v4/web_search', {
       method: 'POST',
@@ -249,6 +250,7 @@ async function zaiSearch(query) {
     });
     if (!res.ok) {
       console.error('z.ai web_search http ' + res.status);
+      if (res.status === 429 || res.status === 403) zaiSearchDisabled = true;
       return null;
     }
     const data = await res.json();
@@ -545,7 +547,10 @@ async function askModel(userText, authorName) {
     let userContent = (authorName ? authorName + ': ' : '') + userText;
     if (needsFresh(userText) && ZAI_KEY) {
       try {
-        const fresh = await webSearch(buildQuery(userText) || userText);
+        const fresh = await Promise.race([
+          webSearch(buildQuery(userText) || userText),
+          new Promise((r) => setTimeout(() => r(null), 10000)),
+        ]);
         if (fresh && !/^no relevant|^error|^search failed/i.test(fresh)) {
           userContent += '\n\n[نتائج بحث ويب حديثة الآن، اعتمد عليها وأجب من واقعها واذكر أن الجواب من بحث]\n' + fresh.slice(0, 2500);
           console.log('pre-search top3: ' + fresh.split('\n').slice(0, 3).join(' || ').slice(0, 500));
