@@ -53,6 +53,7 @@ const SYSTEM = [
   'عندك أدوات: بحث في الويب، قراءة صفحة، كتابة رسالة في قناة، قراءة آخر رسائل قناة، وحفظ ملاحظة أو قراءتها.',
   'إذا كان السؤال عن شيء متغير أو حديث (شخص، شركة، نسخة، رابط، سعر، خبر، أو أفضل شيء الآن) فابحث قبل ما تجاوب، وقل إن الجواب من بحث. وإذا جاوبت من معرفتك بدون بحث قلها صريحة.',
   'أجب على السؤال نفسه اللي انسأل، مو كلام عام عن الموضوع.',
+  'إذا جاوبت من معرفتك على شيء متغير (نسخة، سعر، أفضل شيء الآن) أضف تنبيه قصير إن المعلومة قد تكون قديمة.',
 ].join(' ');
 
 const TOOLS = [
@@ -195,6 +196,48 @@ function decodeBing(href) {
   }
 }
 
+function decodeDdg(href) {
+  try {
+    const u = new URL(String(href).replace(/&amp;/g, '&'), 'https://duckduckgo.com');
+    const t = u.searchParams.get('uddg');
+    if (t) return decodeURIComponent(t);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.toString();
+    return href;
+  } catch (_) {
+    return href;
+  }
+}
+
+async function ddgSearch(q) {
+  const headers = {
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+    'content-type': 'application/x-www-form-urlencoded',
+    'accept-language': 'ar,en;q=0.8',
+  };
+  try {
+    const res = await fetch('https://html.duckduckgo.com/html/', {
+      method: 'POST',
+      headers,
+      body: 'q=' + encodeURIComponent(q),
+      signal: AbortSignal.timeout(15000),
+    });
+    const html = await res.text();
+    const out = [];
+    const re = /<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html)) && out.length < 5) {
+      const title = stripHtml(m[2]).slice(0, 110);
+      const url = decodeDdg(m[1]);
+      if (!title || !/^https?:\/\//.test(url)) continue;
+      out.push(title + ' | ' + url);
+    }
+    return out.length ? out.join('\n') : null;
+  } catch (err) {
+    console.error('ddg failed: ' + (err && err.message ? err.message : err));
+    return null;
+  }
+}
+
 async function zaiSearch(query) {
   if (!ZAI_KEY) return null;
   try {
@@ -228,6 +271,8 @@ async function webSearch(query) {
     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
     'accept-language': 'en-US,en;q=0.9,ar;q=0.8',
   };
+  const ddg = await ddgSearch(q);
+  if (ddg) return ddg;
   const z = await zaiSearch(q);
   if (z) return z;
   const latin = (q.match(/[A-Za-z][A-Za-z0-9.+#_-]*/g) || []).join(' ').trim();
@@ -416,6 +461,16 @@ function pick(text) {
   return 'أنا Bimo، بوت السيرفر. سؤالك وصلني — اسألني بشكل مباشر وأرد عليك.';
 }
 
+function stripNonLang(text) {
+  return String(text || '')
+    .split('\n')
+    .map((l) => l.replace(/[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef\uac00-\ud7af]/g, ' ').replace(/[ \t]{2,}/g, ' ').trim())
+    .filter((l) => l.length === 0 || l.length >= 3)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function sanitize(text) {
   let t = String(text || '');
   t = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ');
@@ -493,7 +548,7 @@ async function askModel(userText, authorName) {
         const fresh = await webSearch(buildQuery(userText) || userText);
         if (fresh && !/^no relevant|^error|^search failed/i.test(fresh)) {
           userContent += '\n\n[نتائج بحث ويب حديثة الآن، اعتمد عليها وأجب من واقعها واذكر أن الجواب من بحث]\n' + fresh.slice(0, 2500);
-          console.log('pre-search injected for: ' + userText.slice(0, 60));
+          console.log('pre-search top3: ' + fresh.split('\n').slice(0, 3).join(' || ').slice(0, 500));
         }
       } catch (err) {
         console.error('pre-search failed: ' + (err && err.message ? err.message : err));
@@ -602,7 +657,7 @@ client.on(Events.MessageCreate, async (message) => {
     const authorName = (message.member && message.member.displayName) || (message.author && message.author.username) || '';
     searchOverride = buildQuery(text);
     const modelText = text ? await askModel(text, authorName) : null;
-    const answer = (sanitize(modelText || '') || pick(text)).slice(0, MAX_REPLY);
+    const answer = (stripNonLang(sanitize(modelText || '')) || pick(text)).slice(0, MAX_REPLY);
     await message.reply({ content: answer, allowedMentions: { repliedUser: false } });
   } catch (err) {
     console.error('reply failed: ' + (err && err.message ? err.message : err));
