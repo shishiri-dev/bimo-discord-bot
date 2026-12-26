@@ -27,7 +27,7 @@ let searchOverride = '';
 function buildQuery(text) {
   const q = String(text || '')
     .replace(/<@!?\d+>/g, ' ')
-    .replace(/ابحث لي عن|ابحث لي|ابحث عن|أبحث عن|دور لي عن|دور عن|ابحث|أعطني الرابط|أعطني رابط|مع الرابط|وأعطني|من فضلك|لو سمحت/gi, ' ')
+    .replace(/ابحث لي عن|ابحث لي|ابحث عن|أبحث عن|دور لي عن|دور عن|ابحث|أعطني الرابط|أعطني رابط|مع الرابط|وأعطني|أعطني|الرابط|من فضلك|لو سمحت/gi, ' ')
     .replace(/[؟?]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -198,6 +198,17 @@ async function webSearch(query) {
     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
     'accept-language': 'en-US,en;q=0.9,ar;q=0.8',
   };
+  const latin = (q.match(/[A-Za-z][A-Za-z0-9.+#_-]*/g) || []).join(' ').trim();
+  const tries = [q];
+  if (latin && latin.toLowerCase() !== q.toLowerCase()) tries.push(latin);
+  for (const attempt of tries) {
+    const r = await searchOnce(attempt, headers);
+    if (r) return r;
+  }
+  return 'no relevant results for: ' + q;
+}
+
+async function searchOnce(q, headers) {
   try {
     const res = await fetch('https://www.bing.com/search?q=' + encodeURIComponent(q) + '&setlang=en', {
       headers,
@@ -216,12 +227,11 @@ async function webSearch(query) {
     }
     const tokens = q.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
     const scored = items.filter((it) => tokens.some((t) => (it.title + ' ' + it.snippet).toLowerCase().includes(t)));
-    const use = scored.length ? scored : [];
-    if (!use.length) return 'no relevant results for: ' + q;
-    return use.slice(0, 5).map((it) => it.title + ' | ' + it.url).join('\n');
+    if (!scored.length) return null;
+    return scored.slice(0, 5).map((it) => it.title + ' | ' + it.url).join('\n');
   } catch (err) {
     console.error('web_search failed: ' + (err && err.message ? err.message : err));
-    return 'search failed: the search service could not be reached';
+    return null;
   }
 }
 
