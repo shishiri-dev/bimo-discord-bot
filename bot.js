@@ -50,7 +50,9 @@ const SYSTEM = [
   'أي سؤال يحتاج قراره، أو يخص مالاً أو حسابات أو شي جدي، قل بوضوح إنك ستوصله لمحمد وتوقف. لا تخترع جواب.',
   'إذا ما تعرف الجواب، قل إنك ما تعرف، ولا تخمّن.',
   'تتعامل فقط داخل سيرفر «بيمو» وفي محادثاتك الخاصة. لا تلمس CREMEENT ولا مجموعة طاقم شيشيري ولا أي سيرفر ثاني.',
-  'عندك أدوات: بحث في الويب، قراءة صفحة، كتابة رسالة في قناة، قراءة آخر رسائل قناة، وحفظ ملاحظة أو قراءتها. استخدمها فقط إذا الطلب يحتاجها فعلاً، وبأقل خطوات، ثم أجب بالنتيجة باختصار.',
+  'عندك أدوات: بحث في الويب، قراءة صفحة، كتابة رسالة في قناة، قراءة آخر رسائل قناة، وحفظ ملاحظة أو قراءتها.',
+  'إذا كان السؤال عن شيء متغير أو حديث (شخص، شركة، نسخة، رابط، سعر، خبر، أو أفضل شيء الآن) فابحث قبل ما تجاوب، وقل إن الجواب من بحث. وإذا جاوبت من معرفتك بدون بحث قلها صريحة.',
+  'أجب على السؤال نفسه اللي انسأل، مو كلام عام عن الموضوع.',
 ].join(' ');
 
 const TOOLS = [
@@ -193,6 +195,32 @@ function decodeBing(href) {
   }
 }
 
+async function zaiSearch(query) {
+  if (!ZAI_KEY) return null;
+  try {
+    const res = await fetch('https://api.z.ai/api/paas/v4/web_search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + ZAI_KEY },
+      body: JSON.stringify({ search_engine: 'search-prime', search_query: String(query).slice(0, 300), count: 8 }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      console.error('z.ai web_search http ' + res.status);
+      return null;
+    }
+    const data = await res.json();
+    const items = Array.isArray(data.search_result) ? data.search_result : [];
+    if (!items.length) return null;
+    return items
+      .slice(0, 5)
+      .map((it) => (it.title || '') + ' | ' + (it.link || '') + (it.content ? ' | ' + String(it.content).replace(/\s+/g, ' ').slice(0, 180) : ''))
+      .join('\n');
+  } catch (err) {
+    console.error('z.ai web_search failed: ' + (err && err.message ? err.message : err));
+    return null;
+  }
+}
+
 async function webSearch(query) {
   const q = String(query || '').trim().slice(0, 300);
   if (!q) return 'error: empty query';
@@ -200,6 +228,8 @@ async function webSearch(query) {
     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
     'accept-language': 'en-US,en;q=0.9,ar;q=0.8',
   };
+  const z = await zaiSearch(q);
+  if (z) return z;
   const latin = (q.match(/[A-Za-z][A-Za-z0-9.+#_-]*/g) || []).join(' ').trim();
   const tries = [q];
   if (latin && latin.toLowerCase() !== q.toLowerCase()) tries.push(latin);
@@ -443,13 +473,30 @@ function toolSummary(results) {
   return null;
 }
 
+function needsFresh(text) {
+  const t = String(text || '');
+  return /(من هي|من هو|منو|مين|عرف|تعرف|أفضل|افضل|آخر|اخر|أحدث|احدث|سعر|أسعار|اخبار|أخبار|إصدار|اصدار|نسخة|رابط|شركة|بوت|وش هو|ايش هو|متى|news|latest|price|who is|best)/i.test(t);
+}
+
 async function askModel(userText, authorName) {
   if (!ZAI_KEY) return null;
   const deadline = Date.now() + 48000;
   for (const model of ZAI_MODELS) {
+    let userContent = (authorName ? authorName + ': ' : '') + userText;
+    if (needsFresh(userText) && ZAI_KEY) {
+      try {
+        const fresh = await webSearch(buildQuery(userText) || userText);
+        if (fresh && !/^no relevant|^error|^search failed/i.test(fresh)) {
+          userContent += '\n\n[نتائج بحث ويب حديثة الآن، اعتمد عليها وأجب من واقعها واذكر أن الجواب من بحث]\n' + fresh.slice(0, 2500);
+          console.log('pre-search injected for: ' + userText.slice(0, 60));
+        }
+      } catch (err) {
+        console.error('pre-search failed: ' + (err && err.message ? err.message : err));
+      }
+    }
     const messages = [
       { role: 'system', content: SYSTEM },
-      { role: 'user', content: (authorName ? authorName + ': ' : '') + userText },
+      { role: 'user', content: userContent },
     ];
     let calls = 0;
     let answered = null;
