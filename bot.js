@@ -501,10 +501,19 @@ function stripNonLang(text) {
   return String(text || '')
     .split('\n')
     .map((l) => l.replace(/[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef\uac00-\ud7af]/g, ' ').replace(/[ \t]{2,}/g, ' ').trim())
-    .filter((l) => l.length === 0 || l.length >= 3)
+    .filter((l) => l.length === 0 || (l.length >= 3 && /[\p{L}\p{N}]/u.test(l)))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+function trimReply(text, max) {
+  const t = String(text || '').trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(0, max);
+  const m = cut.match(/^[\s\S]*[.!?؟\n]/);
+  const out = (m ? m[0] : cut).trim();
+  return out.length >= 120 ? out : cut.trim();
 }
 
 function sanitize(text) {
@@ -532,16 +541,23 @@ async function postChat(model, messages, withTools, budgetMs) {
       body.tools = TOOLS;
       body.tool_choice = 'auto';
     }
-    const res = await fetch(ZAI_URL, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: 'Bearer ' + ZAI_KEY,
-        'accept-language': 'ar',
-      },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
+    const callOnce = () =>
+      fetch(ZAI_URL, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer ' + ZAI_KEY,
+          'accept-language': 'ar',
+        },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+    let res = await callOnce();
+    if (res.status === 429) {
+      console.error('z.ai ' + model + ' http 429, retrying once');
+      await new Promise((r) => setTimeout(r, 2500));
+      res = await callOnce();
+    }
     clearTimeout(timer);
     if (!res.ok) {
       console.error('z.ai ' + model + ' http ' + res.status);
@@ -696,7 +712,7 @@ client.on(Events.MessageCreate, async (message) => {
     const authorName = (message.member && message.member.displayName) || (message.author && message.author.username) || '';
     searchOverride = buildQuery(text);
     const modelText = text ? await askModel(text, authorName) : null;
-    const answer = (stripNonLang(sanitize(modelText || '')) || pick(text)).slice(0, MAX_REPLY);
+    const answer = trimReply(stripNonLang(sanitize(modelText || '')) || pick(text), MAX_REPLY);
     await message.reply({ content: answer, allowedMentions: { repliedUser: false } });
   } catch (err) {
     console.error('reply failed: ' + (err && err.message ? err.message : err));
